@@ -96,7 +96,7 @@ class TaskAnalyzer:
 
         # Parse tasks
         tasks_data = response.get("tasks", [])
-        tasks = [Task.from_dict(t) for t in tasks_data]
+        tasks = [_task_from_model(t) for t in tasks_data]
 
         # Collect warnings
         warnings = response.get("warnings", [])
@@ -106,7 +106,7 @@ class TaskAnalyzer:
         # Post-process: fix missing deadline for relative dates
         # (This is a safety net; the prompt already handles this)
         for task in tasks:
-            if task.deadline is None:
+            if task.planning_mode == "legacy" and task.deadline is None:
                 warnings.append(
                     f"Task '{task.description}' has no deadline. "
                     f"Please provide a deadline for accurate planning."
@@ -114,7 +114,7 @@ class TaskAnalyzer:
 
         # Post-process: ensure start_date matches time words in original text
         # (Safety net for when LLM fails to set start_date)
-        self._fix_missing_start_dates(tasks, text)
+        self._fix_missing_start_dates([t for t in tasks if t.planning_mode == "legacy"], text)
 
         return TaskAnalysisResult(
             tasks=tasks,
@@ -162,7 +162,7 @@ class TaskAnalyzer:
             }
 
         tasks_data = response.get("tasks", [])
-        tasks = [Task.from_dict(t) for t in tasks_data]
+        tasks = [_task_from_model(t) for t in tasks_data]
 
         # Post-process: ensure milestone tasks have subtasks
         for task in tasks:
@@ -284,6 +284,18 @@ class TaskAnalyzer:
                 # Fallback: if this task still has no start_date, assign from the
                 # next unused segment in order
                 pass
+
+
+def _task_from_model(data: dict) -> Task:
+    fields = dict(data)
+    fields.pop("stopped", None)
+    fields.pop("paused", None)
+    fields.pop("deadline_history", None)
+    if fields.get("priority") != 0:
+        fields.pop("priority", None)
+    if fields.get("planning_mode") in (None, "legacy"):
+        fields["planning_mode"] = "reminder" if fields.get("task_type") == "chore" else "goal"
+    return Task.from_dict(fields)
 
 
 # ── Convenience functions ────────────────────────────────────────────

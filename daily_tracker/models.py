@@ -20,6 +20,15 @@ class TaskCheckItem:
     tier_challenge_hours: float = 0.0
     selected_tier: Optional[str] = None  # "min" / "ideal" / "challenge" / None
 
+    checkin_mode: str = "legacy"
+    actual_amount: Optional[float] = None
+    actual_hours: float = 0.0
+    max_amount: Optional[float] = None
+
+    @property
+    def is_binary(self) -> bool:
+        return self.is_chore or self.checkin_mode in ("reminder", "milestone")
+
     @property
     def is_chore(self) -> bool:
         return self.task_type == "chore"
@@ -37,6 +46,10 @@ class TaskCheckItem:
             "tier_ideal_hours": self.tier_ideal_hours,
             "tier_challenge_hours": self.tier_challenge_hours,
             "selected_tier": self.selected_tier,
+            "checkin_mode": self.checkin_mode,
+            "actual_amount": self.actual_amount,
+            "actual_hours": self.actual_hours,
+            "max_amount": self.max_amount,
         }
 
 

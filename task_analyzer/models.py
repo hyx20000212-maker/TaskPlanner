@@ -1,7 +1,7 @@
 """Data models for the task analyzer module."""
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, time
 import re
 from typing import Optional
 
@@ -79,6 +79,56 @@ class Task:
     prerequisites: list = field(default_factory=list)   # Task IDs that must complete before this one
     subtasks: list = field(default_factory=list)        # Milestone subtasks: [{"id":"s1","description":"...","estimated_hours":5,"order":1}]
 
+    planning_mode: str = "legacy"  # legacy / reminder / time / goal
+    reminder_time: Optional[time] = None
+    dates_inferred: bool = False
+    stopped: bool = False
+    paused: bool = False
+    schedule_kind: str | None = None
+    priority: int | None = None
+    deadline_history: list[str] = field(default_factory=list)
+
+    @property
+    def has_hard_deadline(self) -> bool:
+        return self.schedule_kind == "static" or (
+            self.schedule_kind is None and self.deadline is not None
+        )
+
+    @property
+    def is_rankable(self) -> bool:
+        return self.planning_mode in ("goal", "time")
+
+    def deadline_status(self, today: date) -> str | None:
+        if not self.has_hard_deadline or self.deadline is None or self.stopped:
+            return None
+        if today == self.deadline + date.resolution:
+            return "deadline_grace"
+        if today > self.deadline:
+            return "deadline_overdue"
+        return None
+
+    @property
+    def is_reminder(self) -> bool:
+        return self.planning_mode == "reminder"
+
+    @property
+    def is_recurring(self) -> bool:
+        return self.recurrence in ("daily", "weekly")
+
+    def occurs_on(self, day: date) -> bool:
+        if self.stopped or self.paused or (self.start_date and day < self.start_date):
+            return False
+        if self.deadline and day > self.deadline:
+            return False
+        if self.recurrence == "weekly":
+            anchor = self.start_date or self.deadline
+            return anchor is not None and day.weekday() == anchor.weekday()
+        if self.recurrence == "daily":
+            return True
+        if self.is_reminder:
+            return day == (self.start_date or self.deadline)
+        return True
+
     @property
     def is_daily_recurring(self) -> bool:
         return self.recurrence == "daily"
@@ -126,6 +176,14 @@ class Task:
             "recurrence": self.recurrence,
             "prerequisites": self.prerequisites,
             "subtasks": self.subtasks,
+            "planning_mode": self.planning_mode,
+            "reminder_time": self.reminder_time.isoformat(timespec="minutes") if self.reminder_time else None,
+            "dates_inferred": self.dates_inferred,
+            "stopped": self.stopped,
+            "paused": self.paused,
+            "schedule_kind": self.schedule_kind,
+            "priority": self.priority,
+            "deadline_history": self.deadline_history,
         }
 
     @classmethod
@@ -138,7 +196,23 @@ class Task:
             start_date = date.fromisoformat(start_date)
         unit_efficiency, efficiency_unit = _normalize_efficiency(data)
         recurrence = data.get("recurrence", "none")
-        recurrence = recurrence if recurrence in ("none", "daily") else "none"
+        recurrence = recurrence if recurrence in ("none", "daily", "weekly") else "none"
+        mode = data.get("planning_mode", "legacy")
+        if mode not in ("legacy", "reminder", "time", "goal"):
+            raise ValueError("Invalid task planning mode")
+        schedule_kind = data.get("schedule_kind")
+        if schedule_kind not in (None, "static", "dynamic"):
+            raise ValueError("Invalid schedule kind")
+        if schedule_kind == "static" and deadline is None:
+            raise ValueError("A static task requires a deadline")
+        priority = data.get("priority")
+        if type(priority) is not int or priority < 0 or mode not in ("time", "goal"):
+            priority = None
+        reminder_time = data.get("reminder_time")
+        if reminder_time and isinstance(reminder_time, str):
+            reminder_time = time.fromisoformat(reminder_time)
+        if reminder_time and reminder_time.tzinfo is not None:
+            raise ValueError("Reminder time must be local, without a time zone")
         return cls(
             id=data.get("id", ""),
             description=data.get("description", ""),
@@ -157,6 +231,14 @@ class Task:
             recurrence=recurrence,
             prerequisites=data.get("prerequisites", []),
             subtasks=data.get("subtasks", []),
+            planning_mode=mode,
+            reminder_time=reminder_time,
+            dates_inferred=data.get("dates_inferred") is True,
+            stopped=data.get("stopped") is True,
+            paused=data.get("paused") is True,
+            schedule_kind=schedule_kind,
+            priority=priority,
+            deadline_history=data.get("deadline_history", []),
         )
 
 

@@ -7,8 +7,9 @@ Phase 2: Task list with min/ideal/challenge tiers → check all → done
 Daily settlement: at configurable hour, auto-settle and re-plan.
 """
 
+import math
 import random
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Optional
 
 from daily_tracker.models import CheckinState, TaskCheckItem, DayRecord
@@ -36,8 +37,10 @@ class DailyTracker:
         tracker.confirm_phase2(state)   # → done
     """
 
-    def __init__(self, db_path: str = "tracker.db"):
+    def __init__(self, db_path: str = "tracker.db", *, calendar_day: bool = False, checkbox_ui: bool = False):
         self.storage = TrackerStorage(db_path)
+        self.calendar_day = calendar_day
+        self.checkbox_ui = checkbox_ui
 
     # ── Settlement time ─────────────────────────────────────────────
 
@@ -52,10 +55,27 @@ class DailyTracker:
     @property
     def today(self) -> date:
         now = datetime.now()
-        # If before settlement hour, "today" is still the previous calendar day
-        if now.hour < self.settlement_hour:
-            return (now - timedelta(days=1)).date()
-        return now.date()
+        return self.checkin_day(now)
+
+    def checkin_day(self, now: datetime) -> date:
+        if self.calendar_day:
+            return now.date()
+        cutoff = self.storage.settlement_time
+        logical_day = now.date() - timedelta(days=now.time() < cutoff)
+        if self.checkbox_ui:
+            # Changing the cutoff must not reopen a settled day.
+            last = self.storage.get_last_settlement_date()
+            if last is not None and last < now.date():
+                return max(logical_day, last + timedelta(days=1))
+        return logical_day
+
+    def reminder_due(self, task: Task, day: date) -> datetime | None:
+        cutoff = time() if self.calendar_day else self.storage.settlement_time
+        when = task.reminder_time or cutoff
+        occurrence = day + timedelta(days=when < cutoff)
+        if task.occurs_on(occurrence):
+            return datetime.combine(occurrence, when)
+        return None
 
     # ── State management ────────────────────────────────────────────
 
@@ -71,14 +91,22 @@ class DailyTracker:
         d = self.today
 
         # Auto-settle any days between last settlement and today
-        self._auto_settle()
+        self.settle_past_days()
 
         # Try existing state
         state = self.storage.get_checkin_state(d)
         if state:
-            if plan and tasks and self._state_needs_rebuild(state, tasks):
-                state = self._create_from_plan(d, plan, tasks)
-                self.storage.save_checkin_state(state)
+            if plan is not None and tasks is not None:
+                updated = self._create_from_plan(d, plan, tasks)
+                selected = {item.task_id: item for item in state.tasks if item.selected_tier}
+                updated.tasks = [selected.pop(item.task_id, item) for item in updated.tasks]
+                updated.tasks.extend(selected.values())
+                if updated.tasks != state.tasks:
+                    state.tasks = updated.tasks
+                    state.phase2_done = state.all_min_selected
+                    if not state.phase2_done:
+                        state.phase2_time = None
+                    self.storage.save_checkin_state(state)
             return state
 
         # Create from plan
@@ -90,14 +118,6 @@ class DailyTracker:
         # No plan available — return empty state
         state = CheckinState(date=d)
         return state
-
-    @staticmethod
-    def _state_needs_rebuild(state: CheckinState, tasks: list[Task]) -> bool:
-        if not tasks:
-            return False
-        state_ids = {item.task_id for item in state.tasks}
-        plan_ids = {task.id for task in tasks}
-        return state_ids != plan_ids
 
     def _create_from_plan(
         self, d: date, plan: PlanResult, tasks: list[Task],
@@ -115,15 +135,31 @@ class DailyTracker:
         for a in today_allocations:
             alloc_map[a.task_id] = a
 
-        # Build task→original task map
-        task_map: dict[str, Task] = {}
-        for t in tasks:
-            task_map[t.id] = t
-
         # Create check items with three tiers (or binary for chores)
         check_items: list[TaskCheckItem] = []
         for t in tasks:
+            if t.stopped or t.paused:
+                continue
             alloc = alloc_map.get(t.id)
+            if t.is_reminder:
+                due = self.reminder_due(t, d)
+                if due and datetime.now() >= due:
+                    check_items.append(TaskCheckItem(
+                        task_id=t.id, description=t.description, task_type=t.task_type,
+                        unit="", tier_min=1, tier_ideal=1, tier_challenge=1,
+                        checkin_mode="reminder",
+                    ))
+                continue
+            if self.checkbox_ui:
+                if alloc is not None and alloc.amount > 0:
+                    check_items.append(TaskCheckItem(
+                        task_id=t.id, description=t.description, task_type=t.task_type,
+                        unit=t.unit, tier_min=0, tier_ideal=alloc.amount, tier_challenge=0,
+                        tier_ideal_hours=alloc.hours, checkin_mode=t.planning_mode,
+                    ))
+                continue
+            if t.planning_mode != "legacy" and (alloc is None or alloc.amount <= 0):
+                continue
             base_amount = alloc.amount if alloc else t.min_daily_amount or 0
             efficiency = t.unit_efficiency if t.unit_efficiency > 0 else 1.0
 
@@ -143,10 +179,28 @@ class DailyTracker:
                 ))
                 continue
 
+            if t.planning_mode == "goal" and t.is_milestone:
+                check_items.append(TaskCheckItem(
+                    task_id=t.id, description=t.description, task_type=t.task_type,
+                    unit=t.unit, tier_min=1, tier_ideal=1, tier_challenge=1,
+                    tier_min_hours=t.estimated_hours,
+                    tier_ideal_hours=t.estimated_hours,
+                    tier_challenge_hours=t.estimated_hours,
+                    checkin_mode="milestone",
+                ))
+                continue
+
             # Three tiers around the base allocation
             tier_min = max(1, round(base_amount * 0.7, 0))
             tier_ideal = max(2, round(base_amount, 0))
             tier_challenge = max(3, round(base_amount * 1.3, 0))
+            if t.planning_mode in ("time", "goal"):
+                progress = plan.progress[t.id]
+                tier_min = base_amount * 0.7
+                tier_ideal = base_amount
+                tier_challenge = base_amount * 1.3
+                if not t.is_recurring:
+                    tier_challenge = min(tier_challenge, progress.total_amount)
 
             check_items.append(TaskCheckItem(
                 task_id=t.id,
@@ -156,9 +210,11 @@ class DailyTracker:
                 tier_min=tier_min,
                 tier_ideal=tier_ideal,
                 tier_challenge=tier_challenge,
-                tier_min_hours=round(tier_min / efficiency, 1),
-                tier_ideal_hours=round(tier_ideal / efficiency, 1),
-                tier_challenge_hours=round(tier_challenge / efficiency, 1),
+                tier_min_hours=tier_min / efficiency,
+                tier_ideal_hours=tier_ideal / efficiency,
+                tier_challenge_hours=tier_challenge / efficiency,
+                checkin_mode=t.planning_mode,
+                max_amount=progress.total_amount if t.planning_mode in ("time", "goal") and not t.is_recurring else None,
             ))
 
         return CheckinState(
@@ -209,14 +265,47 @@ class DailyTracker:
 
         return "ok"
 
+    def toggle_checkin(self, state: CheckinState, task_id: str) -> bool:
+        """Toggle once against the persisted state while the check-in day is open."""
+        if state.date != self.today:
+            return False
+        current = self.storage.get_checkin_state(state.date)
+        if current is None:
+            return False
+        item = next((entry for entry in current.tasks if entry.task_id == task_id), None)
+        if item is None:
+            return False
+        item.selected_tier = None if item.selected_tier else "checked"
+        item.actual_amount = None
+        item.actual_hours = 0.0
+        current.phase2_done = current.all_min_selected
+        current.phase2_time = datetime.now() if current.phase2_done else None
+        self.storage.save_checkin_state(current)
+        return True
+
+    def record_actual(self, state: CheckinState, task_id: str, amount: float) -> bool:
+        item = next((entry for entry in state.tasks if entry.task_id == task_id), None)
+        if (item is None or item.is_binary or item.checkin_mode not in ("time", "goal")
+                or item.selected_tier or not math.isfinite(amount) or amount <= 0
+                or (item.max_amount is not None and amount > item.max_amount)):
+            return False
+        item.actual_amount = amount
+        item.actual_hours = amount * item.tier_ideal_hours / item.tier_ideal
+        item.selected_tier = "actual"
+        state.phase2_done = state.all_min_selected
+        if state.phase2_done:
+            state.phase2_time = datetime.now()
+        self.storage.save_checkin_state(state)
+        return True
+
     # ── Settlement ──────────────────────────────────────────────────
 
-    def _auto_settle(self):
+    def settle_past_days(self):
         """Auto-settle any days between last settlement and today."""
-        last = self.storage.get_last_settlement_date() or (
-            self.today - timedelta(days=1)
-        )
-        check_date = last + timedelta(days=1)
+        last = self.storage.get_last_settlement_date()
+        check_date = last + timedelta(days=1) if last else self.storage.first_checkin_before(self.today)
+        if check_date is None:
+            return
         while check_date < self.today:
             self._settle_day(check_date)
             check_date += timedelta(days=1)
@@ -231,10 +320,13 @@ class DailyTracker:
         if state:
             for t in state.tasks:
                 tier = t.selected_tier or "none"
-                if tier == "min":
+                if tier == "actual":
+                    amount = t.actual_amount or 0.0
+                    hours = t.actual_hours
+                elif tier == "min":
                     amount = t.tier_min
                     hours = t.tier_min_hours
-                elif tier == "ideal":
+                elif tier in ("ideal", "checked"):
                     amount = t.tier_ideal
                     hours = t.tier_ideal_hours
                 elif tier == "challenge":
@@ -248,6 +340,7 @@ class DailyTracker:
                     "task_id": t.task_id,
                     "description": t.description,
                     "tier": tier,
+                    "outcome": ("done" if t.selected_tier else "skipped") if t.checkin_mode == "reminder" else "progress",
                     "amount": amount,
                     "unit": t.unit,
                     "hours": hours,

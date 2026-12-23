@@ -39,7 +39,10 @@ Given the user's task description, produce a JSON object with the following stru
     {{
       "id": "task_001",
       "description": "A concise 5-15 word description of the task",
-      "task_type": "one of: memorize, exercise, reading, writing, chore, project, other",
+      "task_type": "memorize, exercise, reading, writing, chore, project, milestone, or other",
+      "planning_mode": "reminder, time, or goal",
+      "dates_inferred": false,
+      "reminder_time": null,
       "total_amount": 500,
       "unit": "words / problems / pages / meters / items / time",
       "difficulty": 3,
@@ -51,7 +54,7 @@ Given the user's task description, produce a JSON object with the following stru
       "suggested_daily_hours": 3.5,
       "confidence": 0.8,
       "notes": "Any relevant observations, assumptions made, or warnings",
-      "recurrence": "none or daily"
+      "recurrence": "none, daily, or weekly"
     }}
   ],
   "warnings": ["Any issues detected: ambiguous deadline, very aggressive timeline, etc."]
@@ -68,7 +71,7 @@ Given the user's task description, produce a JSON object with the following stru
    - "下周开始X / start next week": set `start_date` to next Monday, leave `deadline` as null or as stated.
    - Convert relative dates (明天, 后天, 今天, 下周, 周末, today, tomorrow, next week, next month) to absolute dates assuming TODAY is {TODAY}.
 
-1a. **Non-quantified chore tasks**: If the user mentions a brief one-off task that has no natural quantity — e.g. "刷牙" (brush teeth), "洗脸" (wash face), "买菜" (grocery shopping), "聚会" (hang out with friends), "提醒我X" (remind me to X) — set `task_type` = "chore", `total_amount` = `estimated_hours` (so e.g. 0.5 for a 30-min task), `unit` = "hours", `unit_efficiency` = 1.0. Estimate `estimated_hours` directly (chores are typically 0.1-2.0h). Set `start_date` and `deadline` based on the user's time words if any. Chores display a single "Complete" button — no min/ideal/challenge tiers.
+1a. **Reminder tasks**: Use planning_mode=reminder and estimate zero workload. Dates refer to reminder occurrences and the optional end of a series.
 
 2. **Estimate total hours**: Based on the efficiency table above, the difficulty level you judge, and the total amount. Be conservative — it's better to overestimate slightly than underestimate.
 
@@ -88,7 +91,7 @@ Given the user's task description, produce a JSON object with the following stru
    - <0.3: You're basically guessing; add a warning
 
 5. **Flag issues in warnings**: 
-   - Deadline is missing → "No deadline specified — please provide one for accurate planning"
+   - A date is ambiguous → explain what was inferred or what the user needs to confirm.
    - Timeline seems unrealistic → "500 words in 2 days requires ~250 words/day — very aggressive"
    - Ambiguous task type → "Unclear if this is reading or exercise — assumed reading"
 
@@ -109,6 +112,33 @@ USER_PROMPT_TEMPLATE = """Please analyze the following task description:
 MULTI_TASK_HINT = """Note: this text may contain multiple distinct tasks. Please identify and separate each one."""
 
 
+TASK_BEHAVIOR_RULES = """
+Planning classification (takes precedence over the general extraction rules above):
+1. First decide whether each request is a reminder or needs a workload plan. Always emit
+   planning_mode: reminder, time, or goal. Content labels such as writing do not determine behavior.
+   For workloads also emit schedule_kind: static for a required deadline, dynamic for an optional
+   target date or no deadline. Static MUST have a real deadline. Set priority=0 only when the user
+   explicitly marks the task urgent; urgency is independent of the deadline. Do not assign ranks.
+2. For reminders use task_type=chore, amount and estimated_hours zero, recurrence none/daily/weekly,
+   start_date as the first reminder day, optional reminder_time HH:MM locally, and deadline only as
+   an explicit end date. Resolve named weekdays to the first matching upcoming date. Split reminders
+   for different weekdays into separate tasks. Never turn an explicit reminder into a learning plan.
+3. For a workload plan resolve explicit start/end dates first. Preserve missing end dates as null,
+   including open routines. For only a deadline use today as the default start. Mark dates_inferred
+   true when proposing a date based on an assumption. Leave dates unknown if the text provides no
+   reliable basis; explain the ambiguity in notes. Do not invent a deadline just to fill the schema.
+4. Use planning_mode=time if minutes/hours are the completion measure. Use hours as the canonical
+   unit; total_amount and estimated_hours are the hours requested, with unit_efficiency=1.
+   For recurring tasks this quantity is per occurrence. Use daily or weekly only when requested;
+   weekly totals without a specific day should be split into time-budget tasks rather than treated
+   as an all-day reminder. Use planning_mode=goal for countable deliverables or milestones.
+   A milestone is a concrete deliverable with a completion criterion. Use one task per deliverable,
+   total_amount=1, unit=milestone, and use subtasks as an informational checklist.
+5. Example: '提醒我每天练琴' is a reminder, '每天练琴半小时' is a time task,
+   and '周五前把这首曲子练熟' is a goal. Repeat only when the user asks for repetition.
+"""
+
+
 # ── Prompt builder ──────────────────────────────────────────────────
 
 def build_system_prompt(today: str, language: str = "en") -> str:
@@ -118,7 +148,7 @@ def build_system_prompt(today: str, language: str = "en") -> str:
         EFFICIENCY_PRIORS=EFFICIENCY_PRIORS,
         TODAY=today,
         OUTPUT_LANGUAGE=output_language,
-    )
+    ) + TASK_BEHAVIOR_RULES
 
 
 # ── Goal decomposition prompt (for non-quantified / vague goals) ────
@@ -145,7 +175,7 @@ Given the user's goal, produce a JSON object that decomposes the goal into a str
       "estimated_hours": 20.0,
       "unit_efficiency": 0.2,
       "efficiency_unit": "steps_per_hour",
-      "deadline": "YYYY-MM-DD",
+      "deadline": "YYYY-MM-DD or null",
       "suggested_daily_hours": 2.0,
       "confidence": 0.8,
       "notes": "Why this step is needed and any assumptions",
@@ -170,7 +200,7 @@ Given the user's goal, produce a JSON object that decomposes the goal into a str
 
 3. **Define concrete subtasks per milestone**: Each milestone should have 2-6 concrete, actionable subtasks. Subtask `estimated_hours` should be realistic — most subtasks take 2-8 hours. The sum of subtask hours should approximately equal the milestone's `estimated_hours`.
 
-4. **Set `total_amount` = number of subtasks**: For milestone tasks, `total_amount` is the subtask count. `unit_efficiency` = number_of_subtasks / estimated_hours.
+4. **Set milestone quantity to one**: Each milestone is one deliverable. Estimate its hours and include subtasks as a checklist.
 
 5. **Set prerequisite dependencies**: If milestone B cannot start before milestone A is complete, add A's ID to B's `prerequisites` list. This ensures the planner schedules them sequentially.
 
@@ -180,7 +210,7 @@ Given the user's goal, produce a JSON object that decomposes the goal into a str
    - Adjust based on the user's stated timeframe
    - Spread milestones evenly across the available time window
 
-7. **Today's date is {TODAY}**. Convert relative dates ("in one month", "by next week") to absolute YYYY-MM-DD format. Set each milestone's deadline as a progressive target within the overall window.
+7. **Today's date is {TODAY}**. Resolve relative dates. Set a deadline only when the request provides a basis for one.
 
 8. **Output language**: Write human-facing fields (`description`, `notes`, `subtasks[].description`, `rationale`, `warnings`, `goal_summary`) in {OUTPUT_LANGUAGE}. Keep machine-readable enum fields in English.
 
@@ -200,16 +230,16 @@ RATIONALE_SYSTEM_PROMPT = """You are an expert study planner explaining a genera
 
 Tasks in this plan fall into two categories:
 
-- **Chore tasks** (type=chore): Simple one-off reminders (e.g., grocery shopping, meeting friends, brushing teeth). These are **all-or-nothing** — they take a fixed block of time and either fit in a day or don't. They are NOT split across days. If a chore has enough time on its scheduled day, it's fully allocated. If not, a warning is issued.
-- **Study/Work tasks** (all other types): Quantified tasks with amount × efficiency = total_hours. These ARE split proportionally across days to meet their deadline. They have min/ideal/challenge tiers.
+- **Legacy fixed-duration chores**: If present in the generated schedule, explain their assigned time as one block. Reminder-only tasks are outside the schedule.
+- **Workload tasks**: Quantities are assigned over days according to the plan. Use the supplied assignments and alerts without inventing time blocks.
 
-When explaining chores, don't talk about "minimum daily amounts" or "proportional allocation" — just say they're scheduled as a single block on their designated day.
+Distinguish deadlines from the planning window for open-ended tasks.
 
 ## Your Task
 
 Given the task list and the generated daily plan, produce a clear explanation (in {OUTPUT_LANGUAGE}) covering:
 
-1. **Overall strategy**: Why the tasks were ordered and prioritized this way. Clearly distinguish between chore reminders (fixed time blocks) and study tasks (spread over days).
+1. **Overall strategy**: Explain the task order, work distribution and how the plan handles deadlines.
 2. **Key decisions**: Why certain tasks are grouped together or spread apart, why some days have more work than others.
 3. **Trade-offs and warnings**: Any risks (tight deadlines, potential overwork, chores that didn't fit) and what to watch for.
 4. **Tips**: Practical advice for executing this plan successfully.
@@ -240,7 +270,7 @@ def build_goal_system_prompt(today: str, language: str = "en") -> str:
         EFFICIENCY_PRIORS=EFFICIENCY_PRIORS,
         TODAY=today,
         OUTPUT_LANGUAGE=output_language,
-    )
+    ) + TASK_BEHAVIOR_RULES
 
 
 def build_goal_user_prompt(raw_text: str) -> str:

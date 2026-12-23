@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Optional
 
 from daily_tracker.models import CheckinState, TaskCheckItem, DayRecord
@@ -46,6 +46,11 @@ class TrackerStorage:
                 CREATE TABLE IF NOT EXISTS user_settings (
                     key TEXT PRIMARY KEY,
                     value TEXT
+                );
+                CREATE TABLE IF NOT EXISTS completed_task (
+                    task_id TEXT PRIMARY KEY,
+                    completion_date TEXT NOT NULL,
+                    task_json TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS quote_index (
                     category TEXT PRIMARY KEY,
@@ -138,6 +143,52 @@ class TrackerStorage:
         finally:
             conn.close()
 
+    def first_checkin_before(self, before: date) -> Optional[date]:
+        conn = self._get_conn()
+        try:
+            row = conn.execute("SELECT MIN(date) FROM checkin_state WHERE date < ?", (before.isoformat(),)).fetchone()
+        finally:
+            conn.close()
+        return date.fromisoformat(row[0]) if row[0] else None
+
+    def get_settled_amounts(self, before: date) -> dict[str, float]:
+        """Read completed quantities from settlement records once per planning run."""
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT tasks_completed_json FROM day_record WHERE settled = 1 AND date < ?",
+                (before.isoformat(),),
+            ).fetchall()
+        finally:
+            conn.close()
+        amounts: dict[str, float] = {}
+        for row in rows:
+            for item in json.loads(row["tasks_completed_json"]):
+                task_id = item["task_id"]
+                amounts[task_id] = amounts.get(task_id, 0.0) + item.get("amount", 0.0)
+        return amounts
+
+    def archive_task(self, task, completed_on: date):
+        conn = self._get_conn()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO completed_task VALUES (?, ?, ?)",
+                (task.id, completed_on.isoformat(), json.dumps(task.to_dict(), ensure_ascii=False)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def completed_tasks(self) -> list[dict]:
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT completion_date, task_json FROM completed_task ORDER BY completion_date DESC, rowid DESC"
+            ).fetchall()
+            return [{"date": row["completion_date"], "task": json.loads(row["task_json"])} for row in rows]
+        finally:
+            conn.close()
+
     def get_recent_record(self, days_back: int = 7) -> list[DayRecord]:
         conn = self._get_conn()
         try:
@@ -181,10 +232,43 @@ class TrackerStorage:
         finally:
             conn.close()
 
+    def completion_date(self, task_id: str, target: float, before: date) -> Optional[date]:
+        conn = self._get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT date, tasks_completed_json FROM day_record WHERE settled = 1 AND date < ? ORDER BY date",
+                (before.isoformat(),),
+            ).fetchall()
+        finally:
+            conn.close()
+        amount = 0.0
+        for row in rows:
+            amount += sum(item.get("amount", 0.0) for item in json.loads(row["tasks_completed_json"])
+                          if item.get("task_id") == task_id)
+            if amount >= target - 1e-7:
+                return date.fromisoformat(row["date"])
+        return None
+
+    @property
+    def settlement_time(self) -> time:
+        value = self.get_setting("settlement_time")
+        if value:
+            try:
+                parsed = time.fromisoformat(value)
+                if parsed.tzinfo is None:
+                    return parsed
+            except ValueError:
+                pass
+        return time(self.settlement_hour)
+
+    @settlement_time.setter
+    def settlement_time(self, value: time):
+        self.set_setting("settlement_time", value.isoformat(timespec="minutes"))
+
     @property
     def settlement_hour(self) -> int:
         val = self.get_setting("settlement_hour", "0")
-        return int(val) if val.isdigit() else 0
+        return min(23, int(val)) if val.isdigit() else 0
 
     @settlement_hour.setter
     def settlement_hour(self, hour: int):

@@ -59,8 +59,9 @@ class PlanningEngine:
         if not slots:
             raise ValueError("At least one daily slot is required")
 
-        self.tasks = tasks
+        self.tasks = [task for task in tasks if not task.stopped and not task.paused and not task.is_reminder]
         self.slots = dict(sorted(slots.items()))  # Sort by date
+        self.first_day = min(self.slots)
         self.max_task_hours_per_day = max_task_hours_per_day
         self.buffer_ratio = max(0.0, min(0.3, buffer_ratio))
         self.max_tasks_per_day = max_tasks_per_day
@@ -97,6 +98,7 @@ class PlanningEngine:
             )
             days.append(daily)
 
+        self._warn_about_deadline_shortfalls(days)
         return PlanResult(
             days=days,
             progress=progress,
@@ -146,7 +148,7 @@ class PlanningEngine:
         # Check each task's DDL feasibility
         today = date.today()
         for task in self.tasks:
-            if task.is_daily_recurring:
+            if task.is_recurring:
                 daily_hours = self._calc_recurring_daily_hours(task)
                 average_supply = total_supply / max(1, len(self.slots))
                 if daily_hours > average_supply * 0.7:
@@ -170,14 +172,37 @@ class PlanningEngine:
                     f"DDL ({task.deadline}). May not be feasible."
                 )
 
+    def _warn_about_deadline_shortfalls(self, days: list[DailyPlan]) -> None:
+        """Check assigned work through each deadline, including shared capacity."""
+        due_tasks = {
+            task.id: task for task in self.tasks
+            if task.deadline is not None and not task.is_recurring
+        }
+        scheduled = dict.fromkeys(due_tasks, 0.0)
+        for day in days:
+            for allocation in day.allocations:
+                task = due_tasks.get(allocation.task_id)
+                if task is not None and day.date <= task.deadline:
+                    scheduled[task.id] += allocation.amount
+
+        for task in due_tasks.values():
+            required = (task.estimated_hours if task.estimated_hours > 0 else 0.5) if task.is_chore else task.total_amount
+            remaining = required - scheduled[task.id]
+            if remaining > 1e-6:
+                unit = "hours" if task.is_chore else task.unit
+                self.warnings.append(
+                    f"Task '{task.description}' has {remaining:.3g} {unit} "
+                    f"not scheduled by deadline ({task.deadline})."
+                )
+
     def _init_task_state(
         self, progress: dict[str, TaskProgress]
     ) -> list[Task]:
         """Initialize progress trackers and return mutable task copies."""
         remaining = []
-        plan_days = max(1, len(self.slots))
         for t in self.tasks:
-            total_amount = t.total_amount * plan_days if t.is_daily_recurring else t.total_amount
+            occurrences = sum(t.occurs_on(day) for day in self.slots) if t.is_recurring else 1
+            total_amount = t.total_amount * occurrences
             progress[t.id] = TaskProgress(
                 task_id=t.id,
                 description=t.description,
@@ -228,6 +253,10 @@ class PlanningEngine:
             if t.total_amount > 0
             and self._prerequisites_satisfied(t, progress)
             and (t.start_date is None or date >= t.start_date)
+            and (not t.is_recurring or t.occurs_on(date))
+            and (t.planning_mode == "legacy" or (
+                date <= (t.deadline or max(self.first_day, t.start_date or self.first_day) + timedelta(days=6))
+            ))
         ]
 
         # Warn if any tasks are blocked by unsatisfied prerequisites
@@ -260,7 +289,7 @@ class PlanningEngine:
             urgent = []   # DDL within 3 days — always allocated
             normal = []
             for t in active_all:
-                if t.is_daily_recurring or (t.deadline and (t.deadline - date).days <= 3):
+                if t.is_recurring or (t.deadline and (t.deadline - date).days <= 3):
                     urgent.append(t)
                 else:
                     normal.append(t)
@@ -307,7 +336,7 @@ class PlanningEngine:
         for alloc in allocations:
             for t in remaining_tasks:
                 if t.id == alloc.task_id:
-                    if not t.is_daily_recurring:
+                    if not t.is_recurring:
                         t.total_amount = max(0.0, t.total_amount - alloc.amount)
                     break
             if alloc.task_id in progress:
@@ -410,7 +439,7 @@ class PlanningEngine:
             extra_h = 0.0
             extra_amount = 0.0
 
-            if remaining_hours > 0 and task.total_amount > min_amount and not task.is_daily_recurring:
+            if remaining_hours > 0 and task.total_amount > min_amount and not task.is_recurring:
                 # Proportional to remaining work
                 remaining_work_ratio = (
                     task.total_amount / sum(t.total_amount for t in active)
@@ -425,6 +454,7 @@ class PlanningEngine:
                 if task.unit_efficiency > 0:
                     extra_amount = extra_h * task.unit_efficiency
                 extra_amount = min(extra_amount, task.total_amount - min_amount)
+                extra_h = extra_amount / task.unit_efficiency if task.unit_efficiency > 0 else 0.0
 
             total_h = min_h + extra_h
             total_amount = min_amount + extra_amount
@@ -446,7 +476,7 @@ class PlanningEngine:
     @staticmethod
     def _calc_min_daily_hours(task: Task, today: date) -> float:
         """Calculate minimum daily hours to meet DDL."""
-        if task.is_daily_recurring:
+        if task.is_recurring:
             return PlanningEngine._calc_recurring_daily_hours(task)
 
         if task.deadline is None:
@@ -454,7 +484,7 @@ class PlanningEngine:
 
         days_left = (task.deadline - today).days
         if days_left <= 0:
-            return task.estimated_hours  # Overdue — allocate all remaining
+            return task.total_amount / task.unit_efficiency if task.unit_efficiency > 0 else task.estimated_hours
 
         if task.unit_efficiency <= 0:
             return 0.0
@@ -472,8 +502,8 @@ class PlanningEngine:
         return task.estimated_hours
 
     def _task_plan_hours(self, task: Task) -> float:
-        if task.is_daily_recurring:
-            return self._calc_recurring_daily_hours(task) * max(1, len(self.slots))
+        if task.is_recurring:
+            return self._calc_recurring_daily_hours(task) * sum(task.occurs_on(day) for day in self.slots)
         return task.estimated_hours
 
 

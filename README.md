@@ -5,6 +5,41 @@
 
 ---
 
+## Task behavior in the desktop app
+
+- **Reminders** can be one-time, daily, or weekly. Use a local time for a timed
+  reminder. Check in once per occurrence. Unchecked occurrences expire when
+  the day ends and do not reserve any planning hours. The desktop app needs
+  to be running for tray notifications.
+- **Time targets** track hours, while **goal targets** track a quantity or a
+  milestone. Click the checkbox to record the day's planned amount. Click it
+  again to undo before settlement. User settings provides a daily cutoff
+  (00:00 by default). Checked work enters completed history after settlement.
+- A requested start date and deadline bound workload allocation. With a
+  deadline only, planning starts today. Proposed dates require confirmation.
+  Open-ended work is planned in seven-day windows and can be paused, resumed,
+  or stopped from **Manage tasks**. Stopping also keeps check-in history.
+- Existing saved tasks without a planning mode retain their original behavior.
+  Run the offline desktop workflow regressions with
+  python -m unittest -v test_task_behavior test_append_regression.
+
+## Static dates, priorities, and balanced workloads
+
+- Static tasks require a deadline. Dynamic tasks can have a soft target or an
+  open-ended planning window. The task list can extend static deadlines.
+- Priority 0 marks urgent work. Other active workload tasks form a unique
+  numbered queue. Open **Priority settings** to enable AI ordering or choose
+  where incoming tasks are inserted. Manual order is a reference for AI.
+- Flexible work spreads over the permitted dates according to daily remaining
+  capacity. Priority decides which competing hard deadlines receive capacity
+  when they cannot all be met. Recurring work stays on the requested days.
+- A missed static deadline has a one-day decision window. Use **Completed
+  tasks** to view completion dates and any deadline changes.
+- The sticky note's paperclip pins or unpins the window. Pinned notes stay
+  above other windows, cannot be dragged, and fade when the pointer leaves.
+- Run the scheduling regressions with
+  python -m unittest -v test_priority_planning test_task_behavior test_append_regression.
+
 ## Project Structure
 
 ```
